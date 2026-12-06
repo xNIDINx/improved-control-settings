@@ -1,7 +1,7 @@
 package nidin.control_settings.lobby
 {
-   import flash.display.MovieClip;
    import flash.display.DisplayObjectContainer;
+   import flash.events.IEventDispatcher;
    import net.wg.data.constants.generated.LAYER_NAMES;
    import net.wg.infrastructure.base.AbstractView;
    import net.wg.infrastructure.events.LoaderEvent;
@@ -29,6 +29,9 @@ package nidin.control_settings.lobby
 
       private var settingsWrapper:SettingsWrapper = null;
       private var wrappedWindow:IView = null;
+      private var viewLoader:IEventDispatcher = null;
+      private var bridgeParent:DisplayObjectContainer = null;
+      private var closing:Boolean = false;
 
       public function LobbyHook()
       {
@@ -105,7 +108,8 @@ package nidin.control_settings.lobby
       {
          super.onPopulate();
          var containerManager:ContainerManagerBase = App.containerMgr as ContainerManagerBase;
-         containerManager.loader.addEventListener(LoaderEvent.VIEW_LOADED,this.onViewLoaded,false,0,true);
+         this.viewLoader = containerManager.loader as IEventDispatcher;
+         this.viewLoader.addEventListener(LoaderEvent.VIEW_LOADED,this.onViewLoaded,false,0,true);
          // The hook can finish loading after a settings window has opened.
          // Windows are wrapped managed content, including in the battle app.
          for each(var layer:String in [LAYER_NAMES.VIEWS,LAYER_NAMES.WINDOWS,LAYER_NAMES.FULLSCREEN_WINDOWS])
@@ -126,28 +130,53 @@ package nidin.control_settings.lobby
          }
       }
 
+      override protected function onBeforeDispose() : void
+      {
+         // Native disposal can finish on the next frame. Ignore loader events
+         // and the populate callback as soon as destruction has started.
+         this.closing = true;
+         super.onBeforeDispose();
+      }
+
       override protected function onDispose() : void
       {
-         var containerManager:ContainerManagerBase = App.containerMgr as ContainerManagerBase;
-         containerManager.loader.removeEventListener(LoaderEvent.VIEW_LOADED,this.onViewLoaded);
-         this.releaseSettingsWindow();
+         for each(var cleanup:Function in [this.detachLoader,this.releaseSettingsWindow,this.detachBridge])
+         {
+            try
+            {
+               cleanup();
+            }
+            catch(error:Error)
+            {
+               trace("[nidin.control_settings] Bridge cleanup failed: " + error.getStackTrace());
+            }
+         }
          super.onDispose();
       }
 
       override protected function nextFrameAfterPopulateHandler() : void
       {
-         super.nextFrameAfterPopulateHandler();
-         if(parent != App.instance)
+         if(this.closing || App.instance == null)
          {
-            (App.instance as MovieClip).addChild(this);
+            return;
          }
-         // The bridge lives on App, but Wulf still owns an empty window in
+         super.nextFrameAfterPopulateHandler();
+         this.bridgeParent = App.instance as DisplayObjectContainer;
+         if(parent != this.bridgeParent)
+         {
+            this.bridgeParent.addChild(this);
+         }
+         // While settings are open, the bridge lives on App. Wulf still owns an empty window in
          // OVERLAY. Python hides and moves only that empty wrapper to the
          // hidden service layer after native population/show.
          if(this.onBridgeReady != null)
          {
             this.onBridgeReady();
          }
+         // Reparenting bypasses the managed container's normal removal path.
+         // Restore native modal focus now, including the settings dimmer,
+         // instead of leaving it on this bridge until the first mouse click.
+         App.containerMgr.updateFocus();
       }
 
       private function onViewLoaded(param1:LoaderEvent) : void
@@ -157,7 +186,9 @@ package nidin.control_settings.lobby
 
       private function processView(param1:IView) : void
       {
-         if(param1 != null && param1 != this.wrappedWindow && param1.as_config.alias == SETTINGS_WINDOW_LINKAGE)
+         if(!this.closing && param1 != null && !param1.isDisposed() &&
+            param1 != this.wrappedWindow && param1.as_config != null &&
+            param1.as_config.alias == SETTINGS_WINDOW_LINKAGE)
          {
             this.releaseSettingsWindow();
             this.wrappedWindow = param1;
@@ -179,16 +210,47 @@ package nidin.control_settings.lobby
 
       private function releaseSettingsWindow() : void
       {
-         if(this.wrappedWindow != null)
-         {
-            this.wrappedWindow.removeEventListener(LifeCycleEvent.ON_BEFORE_DISPOSE,this.onSettingsWindowDisposed);
-         }
-         if(this.settingsWrapper != null)
-         {
-            this.settingsWrapper.dispose();
-         }
+         var window:IView = this.wrappedWindow;
+         var wrapper:SettingsWrapper = this.settingsWrapper;
          this.settingsWrapper = null;
          this.wrappedWindow = null;
+         try
+         {
+            if(window != null)
+            {
+               window.removeEventListener(LifeCycleEvent.ON_BEFORE_DISPOSE,this.onSettingsWindowDisposed);
+            }
+         }
+         finally
+         {
+            if(wrapper != null)
+            {
+               wrapper.dispose();
+            }
+         }
+      }
+
+      private function detachLoader() : void
+      {
+         // Keep the original dispatcher: App.containerMgr may be replaced or
+         // already unavailable while this application is being torn down.
+         var loader:IEventDispatcher = this.viewLoader;
+         this.viewLoader = null;
+         if(loader != null)
+         {
+            loader.removeEventListener(LoaderEvent.VIEW_LOADED,this.onViewLoaded);
+         }
+      }
+
+      private function detachBridge() : void
+      {
+         var host:DisplayObjectContainer = this.bridgeParent;
+         this.bridgeParent = null;
+         // The native container owns the original wrapper, not this new parent.
+         if(host != null && parent === host)
+         {
+            host.removeChild(this);
+         }
       }
    }
 }

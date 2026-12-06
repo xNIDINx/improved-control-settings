@@ -27,7 +27,6 @@ from skeletons.gui.app_loader import GuiGlobalSpaceID, IAppLoader
 MOD_ID = 'nidin.control_settings'
 VIEW_ALIAS = MOD_ID + '.hook'
 SWF_FILE = 'nidinControlSettings.swf'
-LOAD_DELAY = 1.0
 PREFERENCES_SECTION = 'nidinModeControlProfiles'
 PREFERENCES_VERSION = 2
 DIGITAL_SENSITIVITY_KEY = 'digitalSensitivityEnabled'
@@ -70,7 +69,6 @@ MODE_BY_BONUS_TYPE[ARENA_BONUS_TYPE.TOURNAMENT_COMP7] = 'comp7'
 MODE_BY_BONUS_TYPE[ARENA_BONUS_TYPE.EPIC_BATTLE] = 'frontline'
 MODE_BY_BONUS_TYPE[ARENA_BONUS_TYPE.EPIC_BATTLE_TRAINING] = 'frontline'
 
-_loadCallback = None
 _appLoader = None
 _profiles = None
 # The arena's selected mode and the mapping currently installed in the client
@@ -82,6 +80,9 @@ _settingsWindows = set()
 # live. Keep it until the last settings window is released, including on errors.
 _settingsCommonBindings = None
 _hookViewsByApp = {}
+# Track ownership before native population, including windows still loading.
+# SettingsWindow.app is cleared before onDisposed, so retain its app here.
+_hookAppsByWindow = {}
 _modEnabled = True
 _digitalSensitivityEnabled = True
 _sliderPositionsEnabled = False
@@ -452,14 +453,22 @@ class NidinControlSettingsHook(View):
 
     def _populate(self):
         super(NidinControlSettingsHook, self)._populate()
+        if (self.app not in _hookAppsByWindow.values() or
+                _hookViewsByApp.get(id(self.app), self) is not self):
+            # A late completion must not leave an orphan after early close.
+            self.destroy()
+            return
         _hookViewsByApp[id(self.app)] = self
         _log('UI hook loaded for the current Scaleform app')
 
-    def _dispose(self):
+    def _destroy(self):
         appKey = id(self.app)
-        if _hookViewsByApp.get(appKey) is self:
-            del _hookViewsByApp[appKey]
-        super(NidinControlSettingsHook, self)._dispose()
+        try:
+            # _destroy also runs when a view is cancelled before _populate.
+            return super(NidinControlSettingsHook, self)._destroy()
+        finally:
+            if _hookViewsByApp.get(appKey) is self:
+                del _hookViewsByApp[appKey]
 
     def refreshSettings(self):
         if self._isDAAPIInited():
@@ -516,10 +525,14 @@ def _registerView():
 
 
 def _ensureHookForApp(app):
-    if app is None or id(app) in _hookViewsByApp:
+    if app is None or app not in _hookAppsByWindow.values() or id(app) in _hookViewsByApp:
         return
     try:
-        app.loadView(SFViewLoadParams(VIEW_ALIAS))
+        # Unlike app.loadView, ContainerManager.load returns the pending view.
+        # Keeping it lets early close cancel the native loader via destroy().
+        hook = app.containerManager.load(SFViewLoadParams(VIEW_ALIAS))
+        if hook is not None:
+            _hookViewsByApp[id(app)] = hook
         _log('UI hook load requested for the current Scaleform app')
     except Exception as error:
         _log('could not load UI hook: %r' % error)
@@ -527,18 +540,9 @@ def _ensureHookForApp(app):
 
 def _onGUIInitialized():
     _registerModSettings()
-    _ensureHookForApp(_appLoader.getDefLobbyApp())
-    _ensureHookForApp(_appLoader.getDefBattleApp())
-
-
-def _loadView():
-    global _loadCallback
-    _loadCallback = None
-    _onGUIInitialized()
 
 
 def _onGUISpaceEntered(spaceID):
-    global _loadCallback
     if spaceID == GuiGlobalSpaceID.BATTLE:
         # Reconcile once after battle GUI initialization, not only at Avatar
         # creation while the lobby is still being torn down.
@@ -555,15 +559,14 @@ def _onGUISpaceEntered(spaceID):
             _loadProfiles()
         except Exception as error:
             _log('could not initialise profiles: %r' % error)
-    if _loadCallback is not None:
-        BigWorld.cancelCallback(_loadCallback)
-    _loadCallback = BigWorld.callback(LOAD_DELAY, _loadView)
+    _onGUIInitialized()
 
 
 _originalMappingSave = CommandMapping.CommandMapping.save
 _originalSettingsPopulate = SettingsWindow._populate
 _originalSettingsDispose = SettingsWindow._dispose
 _originalSettingsUpdate = SettingsWindow._update
+_originalSettingsSetEnvironment = SettingsWindow.setEnvironment
 _originalKeyboardGet = KeyboardSetting.getCurrentMapping
 _originalKeyboardSet = KeyboardSetting.setSystemValue
 
@@ -573,6 +576,35 @@ def _releaseSettingsWindow(window):
     _settingsWindows.discard(id(window))
     if not _settingsWindows:
         _settingsCommonBindings = None
+    app = _hookAppsByWindow.pop(id(window), None)
+    if app is not None:
+        window.onDisposed -= _releaseSettingsWindow
+        if app not in _hookAppsByWindow.values():
+            hook = _hookViewsByApp.pop(id(app), None)
+            if hook is not None:
+                try:
+                    # Native destroy handles both LOADING and LOADED views.
+                    hook.destroy()
+                except Exception as error:
+                    _log('could not destroy settings UI hook: %r' % error)
+
+
+def _trackSettingsHook(window):
+    app = window.app
+    if app is None:
+        return
+    if id(window) not in _hookAppsByWindow:
+        _hookAppsByWindow[id(window)] = app
+        window.onDisposed += _releaseSettingsWindow
+    _ensureHookForApp(app)
+
+
+def _settingsSetEnvironment(window, *args, **kwargs):
+    result = _originalSettingsSetEnvironment(window, *args, **kwargs)
+    # Native loader calls this before submitting the settings SWF. Request the
+    # bridge first, preserving the existing early Flash listener/prepare order.
+    _trackSettingsHook(window)
+    return result
 
 
 def _settingsPopulate(window, *args, **kwargs):
@@ -582,8 +614,8 @@ def _settingsPopulate(window, *args, **kwargs):
         # live battle mapping or notifying the equipment panel of a switch.
         _settingsCommonBindings = _getCommonBindings()
     _settingsWindows.add(id(window))
-    _ensureHookForApp(window.app)
     try:
+        _trackSettingsHook(window)
         return _originalSettingsPopulate(window, *args, **kwargs)
     except Exception:
         _releaseSettingsWindow(window)
@@ -644,6 +676,7 @@ KeyboardSetting.setSystemValue = _setKeyboardMapping
 SettingsWindow._populate = _settingsPopulate
 SettingsWindow._dispose = _settingsDispose
 SettingsWindow._update = _settingsUpdate
+SettingsWindow.setEnvironment = _settingsSetEnvironment
 _registerModSettings()
 _registerView()
 _appLoader = dependency.instance(IAppLoader)
